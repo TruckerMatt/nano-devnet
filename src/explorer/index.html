@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>nano-devnet — Local Block-Lattice Explorer</title>
+    <link rel="stylesheet" href="/explorer/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot-logo" aria-hidden="true"></span>
+        <div>
+          <h1>nano-devnet</h1>
+          <p class="warn-sub">LOCAL DEVNET ONLY · DO NOT SEND MAINNET XNO</p>
+        </div>
+      </div>
+
+      <div class="status-pills">
+        <span class="pill" id="ws-pill">
+          <span class="ws-dot" id="ws-dot"></span>
+          <span id="ws-label">WS Connecting</span>
+        </span>
+        <span class="pill mono" id="block-count-pill">Blocks: 0</span>
+        <span class="pill mono" id="time-pill">Time: —</span>
+        <button id="snapshot-btn" type="button" class="btn">Snapshot</button>
+        <button id="revert-btn" type="button" class="btn" disabled>Revert</button>
+        <button id="reset-btn" type="button" class="btn btn-danger">Reset</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <main class="layout">
+      <!-- Accounts & Faucet -->
+      <section class="card span-2">
+        <div class="card-head">
+          <h2>Devnet Accounts &amp; Faucet</h2>
+          <button id="receive-all-btn" type="button" class="btn btn-primary">
+            Receive All Pending
+          </button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Address</th>
+                <th class="num">Balance (XNO)</th>
+                <th class="num">Pending (XNO)</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="accounts-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Quick Send / Faucet External -->
+      <section class="card">
+        <h2>Quick Send / Faucet</h2>
+        <form id="send-form" class="form-stack">
+          <label>
+            From
+            <select id="send-from"></select>
+          </label>
+          <label>
+            To (any valid <code>nano_</code> address)
+            <input id="send-to" type="text" placeholder="nano_..." required />
+          </label>
+          <label>
+            Amount (XNO)
+            <input id="send-amount" type="text" value="10" required />
+          </label>
+          <label class="checkbox-row">
+            <input id="send-autoreceive" type="checkbox" />
+            Auto-receive (for devnet accounts)
+          </label>
+          <button type="submit" class="btn btn-primary">Send XNO</button>
+        </form>
+      </section>
+
+      <!-- Chaos Controls -->
+      <section class="card">
+        <h2>Chaos &amp; Consensus Controls</h2>
+        <div class="form-stack">
+          <label>
+            PoW Difficulty Preset
+            <select id="chaos-difficulty">
+              <option value="dev">dev (fast ~20ms, accepts mainnet PoW)</option>
+              <option value="none">none (instant, any 16-hex work)</option>
+              <option value="mainnet">mainnet (strict threshold)</option>
+            </select>
+          </label>
+          <label>
+            Confirmation Delay (ms)
+            <input id="chaos-delay" type="number" min="0" max="60000" value="0" />
+          </label>
+          <label class="checkbox-row">
+            <input id="chaos-autoconfirm" type="checkbox" checked />
+            Auto-confirm incoming blocks
+          </label>
+          <div class="btn-row">
+            <button id="chaos-apply-btn" type="button" class="btn btn-primary">Apply Settings</button>
+            <button id="chaos-fail429-btn" type="button" class="btn btn-warn">Fail Next RPC (429)</button>
+            <button id="advance-time-btn" type="button" class="btn">+1h Clock</button>
+          </div>
+          <p class="hint" id="chaos-status"></p>
+        </div>
+      </section>
+
+      <!-- Live Block Feed -->
+      <section class="card">
+        <div class="card-head">
+          <h2>Live Blocks</h2>
+          <button id="refresh-blocks-btn" type="button" class="btn">Refresh</button>
+        </div>
+        <div id="blocks-list" class="blocks-list"></div>
+      </section>
+
+      <!-- Block Inspector -->
+      <section class="card">
+        <h2>Block Inspector</h2>
+        <pre id="block-inspector" class="code-box">Select a block to inspect its canonical state JSON.</pre>
+      </section>
+
+      <!-- RPC Playground -->
+      <section class="card span-2">
+        <div class="card-head">
+          <h2>RPC Playground</h2>
+          <div class="btn-row">
+            <select id="rpc-preset">
+              <option value="block_count">block_count</option>
+              <option value="version">version</option>
+              <option value="active_difficulty">active_difficulty</option>
+              <option value="devnet_info">devnet_info</option>
+              <option value="devnet_accounts">devnet_accounts</option>
+              <option value="account_info">account_info (Account #0)</option>
+              <option value="work_generate">work_generate</option>
+            </select>
+            <button id="rpc-run-btn" type="button" class="btn btn-primary">Run RPC</button>
+          </div>
+        </div>
+        <div class="rpc-grid">
+          <textarea id="rpc-request" rows="8" spellcheck="false"></textarea>
+          <pre id="rpc-response" class="code-box">// Response appears here</pre>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="/explorer/app.js"></script>
+  </body>
+</html>
