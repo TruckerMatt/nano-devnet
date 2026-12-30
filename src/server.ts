@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { isIP, type AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NanoLedger } from "./ledger";
@@ -61,9 +61,19 @@ function isLocalOrigin(origin: string): boolean {
   }
 }
 
-/** True for a page served by this devnet itself (same loopback host and port). */
+/** An http page addressed by IP. DNS rebinding always needs a host name, so it cannot fake this. */
+function isIpOrigin(origin: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(origin);
+    return protocol === "http:" && isIP(hostname.replace(/^\[|\]$/g, "")) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+/** True for a page served by this devnet itself (same host and port). */
 function isSameHostOrigin(origin: string, reqHostHeader: string | undefined): boolean {
-  if (!isLocalOrigin(origin)) return false;
+  if (!isLocalOrigin(origin) && !(reqHostHeader && isIpOrigin(origin))) return false;
   if (!reqHostHeader) return true;
   return new URL(origin).host.toLowerCase() === reqHostHeader.toLowerCase();
 }
