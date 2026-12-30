@@ -27,6 +27,11 @@ function isTruthyFlag(val: unknown): boolean {
   return val === true || val === "true" || val === 1 || val === "1";
 }
 
+/** `include_only_confirmed`: true unless the caller turns it off, as in node V22+. */
+function onlyConfirmedParam(req: Record<string, unknown>): boolean {
+  return parseOptionalBoolean(req.include_only_confirmed) ?? true;
+}
+
 function formatBlockContents(stored: StoredBlock, jsonBlock: boolean) {
   const obj = {
     type: "state",
@@ -251,7 +256,7 @@ export async function handleRpcRequest(
           out.receivable = bal.receivable;
         }
         if (isTruthyFlag(req.weight)) {
-          out.weight = acc.balance;
+          out.weight = ledger.getAccountWeight(rawAcc);
         }
         return { status: 200, body: out };
       }
@@ -261,7 +266,10 @@ export async function handleRpcRequest(
         if (!isValidAddress(rawAcc)) {
           return { status: 200, body: { error: "Bad account number" } };
         }
-        return { status: 200, body: ledger.getAccountBalance(rawAcc) };
+        return {
+          status: 200,
+          body: ledger.getAccountBalance(rawAcc, onlyConfirmedParam(req)),
+        };
       }
 
       case "accounts_balances": {
@@ -271,7 +279,7 @@ export async function handleRpcRequest(
           if (typeof rawAcc !== "string" || !isValidAddress(rawAcc)) {
             return { status: 200, body: { error: "Bad account number" } };
           }
-          balances[rawAcc] = ledger.getAccountBalance(rawAcc);
+          balances[rawAcc] = ledger.getAccountBalance(rawAcc, onlyConfirmedParam(req));
         }
         return { status: 200, body: { balances } };
       }
@@ -295,11 +303,20 @@ export async function handleRpcRequest(
           return { status: 200, body: { error: "Bad account number" } };
         }
         const countRaw = Number(req.count ?? 10);
-        const count = Number.isFinite(countRaw) && countRaw > 0 ? Math.min(500, Math.floor(countRaw)) : 10;
+        // -1 lists the whole chain back to the open block.
+        const count =
+          countRaw === -1
+            ? Number.POSITIVE_INFINITY
+            : Number.isFinite(countRaw) && countRaw > 0
+              ? Math.floor(countRaw)
+              : 10;
         const head = typeof req.head === "string" && HEX_64_RE.test(req.head) ? req.head : undefined;
         const rawMode = isTruthyFlag(req.raw);
         const items = ledger.getAccountHistory(rawAcc, count, head);
-        const history = items.map((b) => {
+        const last = items[items.length - 1];
+        // Change blocks count towards `count` but only the raw view shows them.
+        const shown = rawMode ? items : items.filter((b) => b.subtype !== "change");
+        const history = shown.map((b) => {
           if (rawMode) {
             return {
               type: "state",
@@ -340,7 +357,14 @@ export async function handleRpcRequest(
         });
         return {
           status: 200,
-          body: { account: normalizeAddress(rawAcc), history },
+          body: {
+            account: normalizeAddress(rawAcc),
+            history,
+            // Present only when `count` stopped before the open block.
+            ...(last && last.block.previous !== ZERO_HASH
+              ? { previous: last.block.previous }
+              : {}),
+          },
         };
       }
 
@@ -360,8 +384,7 @@ export async function handleRpcRequest(
           }
           thresholdRaw = BigInt(req.threshold);
         }
-        const onlyConfirmed =
-          isTruthyFlag(req.include_only_confirmed) || isTruthyFlag(req.only_confirmed);
+        const onlyConfirmed = onlyConfirmedParam(req);
         const entries = ledger
           .getReceivables(rawAcc)
           .filter((e) => BigInt(e.amount) >= thresholdRaw)
@@ -398,8 +421,7 @@ export async function handleRpcRequest(
           }
           thresholdRaw = BigInt(req.threshold);
         }
-        const onlyConfirmed =
-          isTruthyFlag(req.include_only_confirmed) || isTruthyFlag(req.only_confirmed);
+        const onlyConfirmed = onlyConfirmedParam(req);
         const blocks: Record<string, unknown> = {};
         for (const rawAcc of list) {
           if (typeof rawAcc !== "string" || !isValidAddress(rawAcc)) {
@@ -476,12 +498,25 @@ export async function handleRpcRequest(
       }
 
       case "process": {
+        // A real node reads `block` as a JSON string unless json_block is true.
+        const jsonBlock = isTruthyFlag(req.json_block);
         let blockObj: unknown = req.block;
+        if (jsonBlock !== (typeof blockObj === "object" && blockObj !== null)) {
+          return {
+            status: 200,
+            body: {
+              error: "Block is invalid",
+              devnet_hint: jsonBlock
+                ? "json_block is true, so block must be a JSON object"
+                : "block must be a JSON string, or pass json_block: \"true\" to send an object",
+            },
+          };
+        }
         if (typeof blockObj === "string") {
           try {
             blockObj = JSON.parse(blockObj);
           } catch {
-            return { status: 200, body: { error: "Unable to parse JSON block" } };
+            return { status: 200, body: { error: "Block is invalid" } };
           }
         }
         const expectedSubtype =

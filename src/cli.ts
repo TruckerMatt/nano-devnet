@@ -140,7 +140,7 @@ async function main() {
     console.log("╚══════════════════════════════════════════════════════════════╝");
     if (!isLoopback) {
       console.log(
-        `\n[!] Binding to non-loopback host (${devnet.host}). Do NOT expose publicly with real keys.`
+        `\n[!] Binding to non-loopback host (${devnet.host}). No authentication: anyone who can reach it can read private keys and move funds.`
       );
     }
     console.log(`\nRPC Endpoint : ${devnet.rpcUrl}`);
