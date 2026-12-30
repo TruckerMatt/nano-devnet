@@ -1,8 +1,7 @@
 import { rawToXno } from "./ledger";
 import { createNanoDevnet } from "./server";
 import type { DevnetOptions, DifficultyPreset } from "./types";
-
-const VERSION = "0.1.0";
+import { VERSION } from "./version";
 
 function printHelp(): void {
   console.log(`

@@ -53,6 +53,73 @@ function signedSend(ledger: NanoLedger, amountRaw = "1") {
   );
 }
 
+describe("starting funds", () => {
+  const funds = xnoToRaw("1000").toString();
+  const modes: DevnetOptions[] = [{ autoConfirm: false }, { confirmDelayMs: 60_000 }];
+
+  async function expectFunded(ledger: NanoLedger) {
+    const accounts = ledger.knownAccounts.map((a) => a.address);
+    const one = await rpc(ledger, { action: "account_balance", account: accounts[0] });
+    expect(one).toMatchObject({ balance: funds, receivable: "0" });
+    const { balances } = await rpc(ledger, { action: "accounts_balances", accounts });
+    expect(accounts.map((a) => balances[a].balance)).toEqual(accounts.map(() => funds));
+  }
+
+  it.each(modes)("are confirmed at startup and after a reset with %o", async (mode) => {
+    const ledger = newLedger(mode);
+    await expectFunded(ledger);
+    const sent = send(ledger, 0, 1, "1");
+    expect(ledger.getBlock(sent)!.confirmed).toBe(false);
+    await rpc(ledger, { action: "devnet_reset" });
+    await expectFunded(ledger);
+    expect(ledger.exportState().pendingConfirmations).toEqual([]);
+    expect(ledger.getBlock(send(ledger, 0, 1, "1"))!.confirmed).toBe(false);
+  });
+
+  /** What 0.1.0 wrote in these modes: only genesis is confirmed. */
+  function oldFile(ledger: NanoLedger): SerializedLedgerState {
+    const state = JSON.parse(JSON.stringify(ledger.exportState())) as SerializedLedgerState;
+    delete state.pendingConfirmations;
+    for (const [, b] of state.blocks) b.confirmed = b.height === 1 && b.block.account === state.genesis.address;
+    for (const [, a] of state.accounts) {
+      if (a.account === state.genesis.address) continue;
+      a.confirmationHeight = 0;
+      a.confirmationHeightFrontier = ZERO_HASH;
+    }
+    const genesis = state.accounts.find(([k]) => k === state.genesis.address)![1];
+    genesis.confirmationHeight = 1;
+    genesis.confirmationHeightFrontier = genesis.openBlock;
+    return state;
+  }
+
+  it.each(modes)("are confirmed in an imported 0.1.0 file, unlike the user's own blocks, with %o", async (mode) => {
+    const source = newLedger(mode);
+    const sent = send(source, 0, 1, "1");
+    const faucet = source.faucet(source.knownAccounts[2].address, xnoToRaw("5"), true);
+    if (!faucet.ok) throw new Error(faucet.error);
+
+    const restored = newLedger({ accountCount: 1 });
+    restored.importState(oldFile(source));
+    for (const { address } of source.knownAccounts) {
+      expect((await rpc(restored, { action: "account_balance", account: address })).balance).toBe(funds);
+    }
+    for (const hash of [sent, faucet.sendHash, faucet.receiveHash!]) {
+      expect(restored.getBlock(hash)!.confirmed).toBe(false);
+    }
+  });
+
+  it("does not mistake the user's own faucet blocks for starting funds", () => {
+    const source = newLedger({ autoConfirm: false, initialBalanceXno: "0", difficulty: "dev" });
+    const own = source.knownAccounts.map((a) => source.faucet(a.address, xnoToRaw("1"), true));
+    const restored = newLedger();
+    restored.importState(oldFile(source));
+    for (const res of own) {
+      if (!res.ok) throw new Error(res.error);
+      expect(restored.getBlock(res.sendHash)!.confirmed).toBe(false);
+    }
+  });
+});
+
 describe("confirmation (D1, D5)", () => {
   it("confirms ancestors and the source send when auto-confirm is switched back on", async () => {
     const ledger = newLedger({ autoConfirm: false });
@@ -204,6 +271,14 @@ describe("RPC behaviour matching a real node (D3, D4, D7)", () => {
     expect(raw.history).toHaveLength(14);
     expect(raw.history[0].subtype).toBe("change");
 
+    // The newest block is a hidden change block, which does not use up `count`.
+    const newest = await rpc(ledger, { ...base, count: "1" });
+    expect(newest.history).toHaveLength(1);
+    expect(newest.history[0]).toMatchObject({ type: "send", hash: state.frontier });
+    expect(newest.previous).toBe(ledger.getBlock(state.frontier)!.block.previous);
+    const newestRaw = await rpc(ledger, { ...base, count: "1", raw: "true" });
+    expect(newestRaw).toMatchObject({ history: [{ subtype: "change" }], previous: state.frontier });
+
     const page = await rpc(ledger, { ...base, count: "2" });
     const rest = await rpc(ledger, { ...base, count: "-1", head: page.previous });
     expect(page.history.length + rest.history.length).toBe(13);
@@ -237,6 +312,11 @@ describe("RPC behaviour matching a real node (D3, D4, D7)", () => {
   });
 });
 
+it("reports the version from package.json", async () => {
+  const { version } = JSON.parse(readFileSync("package.json", "utf8")) as { version: string };
+  expect((await rpc(newLedger(), { action: "version" })).node_vendor).toBe(`NanoDevnet ${version}`);
+});
+
 describe("server exposure (D6)", () => {
   async function start(options: DevnetOptions): Promise<NanoDevnetInstance> {
     const devnet = await createNanoDevnet({ port: 0, accountCount: 1, difficulty: "none", ...options });
@@ -255,6 +335,36 @@ describe("server exposure (D6)", () => {
     expect((await call(devnet, "devnet_info", devnet.rpcUrl)).status).toBe(200);
     expect((await call(devnet, "devnet_info", "http://localhost:3000")).status).toBe(200);
     expect((await call(devnet, "devnet_info", "http://localhost:3001")).status).toBe(403);
+  });
+
+  // 127.0.0.2 stands in for a LAN address; macOS does not route it by default.
+  it.skipIf(process.platform === "darwin")("serves the explorer opened by IP on a non-loopback host", async () => {
+    const devnet = await start({ host: "127.0.0.2" });
+    expect((await call(devnet, "devnet_accounts", devnet.rpcUrl)).status).toBe(200);
+    for (const origin of ["http://127.0.0.3:" + devnet.port, "http://127.0.0.2:1", "http://evil.example"]) {
+      expect((await call(devnet, "devnet_accounts", origin)).status).toBe(403);
+    }
+    // DNS rebinding: the page's host name points here, so Origin and Host agree.
+    const http = await import("node:http");
+    const name = `evil.example:${devnet.port}`;
+    const status = await new Promise<number>((resolve, reject) => {
+      http
+        .request(
+          {
+            host: "127.0.0.2",
+            port: devnet.port,
+            method: "POST",
+            headers: { Host: name, Origin: `http://${name}`, "Content-Type": "application/json" },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          }
+        )
+        .on("error", reject)
+        .end(JSON.stringify({ action: "devnet_accounts" }));
+    });
+    expect(status).toBe(403);
   });
 
   it('does not give keys to other websites under --cors "*", and still checks Host', async () => {

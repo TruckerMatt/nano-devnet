@@ -8,6 +8,7 @@ import {
   ZERO_HASH,
 } from "./ledger";
 import type { DifficultyPreset, StoredBlock } from "./types";
+import { VERSION } from "./version";
 import {
   DIFFICULTY_THRESHOLDS,
   formatThresholdHex,
@@ -146,7 +147,7 @@ export async function handleRpcRequest(
             rpc_version: "1",
             store_version: "24",
             protocol_version: "20",
-            node_vendor: "NanoDevnet 0.1.0",
+            node_vendor: `NanoDevnet ${VERSION}`,
             store_vendor: "InMemory",
             network: "dev",
             network_identifier: "nano-devnet",
@@ -312,11 +313,9 @@ export async function handleRpcRequest(
               : 10;
         const head = typeof req.head === "string" && HEX_64_RE.test(req.head) ? req.head : undefined;
         const rawMode = isTruthyFlag(req.raw);
-        const items = ledger.getAccountHistory(rawAcc, count, head);
-        const last = items[items.length - 1];
-        // Change blocks count towards `count` but only the raw view shows them.
-        const shown = rawMode ? items : items.filter((b) => b.subtype !== "change");
-        const history = shown.map((b) => {
+        // Only the raw view shows change blocks; like nano-node, hidden ones do not use up `count`.
+        const page = ledger.getAccountHistoryPage(rawAcc, count, head, rawMode);
+        const history = page.blocks.map((b) => {
           if (rawMode) {
             return {
               type: "state",
@@ -361,9 +360,7 @@ export async function handleRpcRequest(
             account: normalizeAddress(rawAcc),
             history,
             // Present only when `count` stopped before the open block.
-            ...(last && last.block.previous !== ZERO_HASH
-              ? { previous: last.block.previous }
-              : {}),
+            ...(page.previous ? { previous: page.previous } : {}),
           },
         };
       }

@@ -37,6 +37,7 @@ const HEX_16_RE = /^[0-9a-fA-F]{16}$/;
 const UINT_RE = /^\d+$/;
 const XNO_DECIMAL_RE = /^\d{1,12}(?:\.\d{1,30})?$/;
 const MAX_SNAPSHOTS = 50;
+const BOOTSTRAP_WORK = "0".repeat(16);
 
 /** Standard 24-word BIP39 test vector mnemonic — LOCAL DEVNET ONLY. NEVER USE ON MAINNET. */
 export const DEFAULT_DEVNET_MNEMONIC =
@@ -309,19 +310,35 @@ export class NanoLedger {
     count = 10,
     head?: string
   ): StoredBlock[] {
+    return this.getAccountHistoryPage(address, count, head, true).blocks;
+  }
+
+  /**
+   * Like getAccountHistory, but can leave change blocks out. Those do not use up `count`.
+   * `previous` is where the walk stopped, or undefined once the open block was reached.
+   */
+  public getAccountHistoryPage(
+    address: string,
+    count: number,
+    head: string | undefined,
+    includeChanges: boolean
+  ): { blocks: StoredBlock[]; previous?: string } {
     const norm = normalizeAddress(address);
     const acc = this.accounts.get(norm);
-    if (!acc) return [];
+    if (!acc) return { blocks: [] };
     const startHash = head ? head.toUpperCase() : acc.frontier;
     const results: StoredBlock[] = [];
-    let currentHash: string | undefined = startHash;
-    while (currentHash && currentHash !== ZERO_HASH && results.length < count) {
+    let currentHash = startHash;
+    while (currentHash !== ZERO_HASH && results.length < count) {
       const b = this.blocks.get(currentHash);
       if (!b || b.block.account !== norm) break;
-      results.push(b);
+      if (includeChanges || b.subtype !== "change") results.push(b);
       currentHash = b.block.previous;
     }
-    return results;
+    return {
+      blocks: results,
+      previous: this.blocks.has(currentHash) ? currentHash : undefined,
+    };
   }
 
   public getRecentBlocks(limit = 50): StoredBlock[] {
@@ -410,8 +427,45 @@ export class NanoLedger {
         if (!res.ok) {
           throw new Error(`Failed to bootstrap account ${acc.address}: ${res.error}`);
         }
+        // Like genesis, the starting funds are settled whatever the confirmation settings say.
+        this.confirmBlock(res.receiveHash ?? res.sendHash);
       }
+      this.clearPendingTimers();
     }
+  }
+
+  /**
+   * Confirms the starting funds in a 0.1.0 file, which left them unconfirmed when
+   * auto-confirmation was off or delayed. They are the first blocks after genesis: one send
+   * without work to each known account in order, all of one amount, each opening its account.
+   * If the chain does not look exactly like that, nothing is confirmed.
+   */
+  private confirmBootstrapBlocks(fundedAddresses: string[]): void {
+    let hash = this.accounts.get(this.genesis.address)?.openBlock;
+    let amount: string | undefined;
+    const receives: string[] = [];
+    for (const address of fundedAddresses) {
+      const next = hash ? this.blocks.get(hash)?.successor : undefined;
+      const send = next ? this.blocks.get(next) : undefined;
+      const account = this.accounts.get(address);
+      const open = account ? this.blocks.get(account.openBlock) : undefined;
+      amount ??= send?.amount;
+      if (
+        !send ||
+        send.subtype !== "send" ||
+        send.block.link_as_account !== address ||
+        send.block.work !== BOOTSTRAP_WORK ||
+        send.amount !== amount ||
+        !open ||
+        open.block.link !== send.hash ||
+        open.block.work !== BOOTSTRAP_WORK
+      ) {
+        return;
+      }
+      receives.push(open.hash);
+      hash = send.hash;
+    }
+    for (const receive of receives) this.confirmBlock(receive);
   }
 
   public clearPendingTimers(): void {
@@ -1102,6 +1156,9 @@ export class NanoLedger {
     const confirmed = Array.from(nextBlocks.values()).filter((b) => b.confirmed);
     for (const blk of this.collectUnconfirmed(confirmed, true)) {
       this.markConfirmed(blk);
+    }
+    if (!Array.isArray(state.pendingConfirmations) && Array.isArray(state.knownAccounts)) {
+      this.confirmBootstrapBlocks(state.knownAccounts.map((a) => String(a?.address)));
     }
     // They also do not say which blocks were waiting; with a delay set, all were.
     const waiting = Array.isArray(state.pendingConfirmations)
