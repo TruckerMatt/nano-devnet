@@ -1,8 +1,7 @@
 import { rawToXno } from "./ledger";
 import { createNanoDevnet } from "./server";
 import type { DevnetOptions, DifficultyPreset } from "./types";
-
-const VERSION = "0.1.0";
+import { VERSION } from "./version";
 
 function printHelp(): void {
   console.log(`
@@ -140,7 +139,7 @@ async function main() {
     console.log("╚══════════════════════════════════════════════════════════════╝");
     if (!isLoopback) {
       console.log(
-        `\n[!] Binding to non-loopback host (${devnet.host}). Do NOT expose publicly with real keys.`
+        `\n[!] Binding to non-loopback host (${devnet.host}). No authentication: anyone who can reach it can read private keys and move funds.`
       );
     }
     console.log(`\nRPC Endpoint : ${devnet.rpcUrl}`);

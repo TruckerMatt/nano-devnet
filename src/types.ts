@@ -115,4 +115,6 @@ export interface SerializedLedgerState {
   accounts: Array<[string, AccountState]>;
   receivables: Array<[string, Array<[string, ReceivableEntry]>]>;
   accountHistories: Array<[string, string[]]>;
+  /** Hashes still waiting for delayed auto-confirmation (absent in 0.1.0 files). */
+  pendingConfirmations?: string[];
 }

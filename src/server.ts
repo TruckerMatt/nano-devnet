@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { isIP, type AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NanoLedger } from "./ledger";
@@ -59,6 +59,32 @@ function isLocalOrigin(origin: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** An http page addressed by IP. DNS rebinding always needs a host name, so it cannot fake this. */
+function isIpOrigin(origin: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(origin);
+    return protocol === "http:" && isIP(hostname.replace(/^\[|\]$/g, "")) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+/** True for a page served by this devnet itself (same host and port). */
+function isSameHostOrigin(origin: string, reqHostHeader: string | undefined): boolean {
+  if (!isLocalOrigin(origin) && !(reqHostHeader && isIpOrigin(origin))) return false;
+  if (!reqHostHeader) return true;
+  return new URL(origin).host.toLowerCase() === reqHostHeader.toLowerCase();
+}
+
+/** Remove private keys and the mnemonic from a devnet_info / devnet_accounts reply. */
+function withoutSecrets(body: Record<string, unknown>): Record<string, unknown> {
+  return JSON.parse(
+    JSON.stringify(body, (key, value: unknown) =>
+      key === "privateKey" || key === "mnemonic" ? undefined : value
+    )
+  ) as Record<string, unknown>;
 }
 
 function readJsonBodyWithLimit(req: IncomingMessage, maxBytes: number): Promise<
@@ -168,7 +194,7 @@ export async function createNanoDevnet(
   const boundToLoopback = isLoopbackHostname(host);
 
   const isHostHeaderAllowed = (hostHeader: string | undefined): boolean => {
-    if (!boundToLoopback || corsOrigin === "*") return true;
+    if (!boundToLoopback) return true;
     if (!hostHeader) return true;
     const hostname = extractHostname(hostHeader);
     return isLoopbackHostname(hostname);
@@ -181,17 +207,8 @@ export async function createNanoDevnet(
     if (!origin) return ""; // No Origin header (curl, Node, CLI, CI) is allowed
     if (corsOrigin === "*") return "*";
     if (corsOrigin && origin === corsOrigin) return origin;
-    // Default strict mode: only allow same-host origin (or exact same loopback port).
-    if (!corsOrigin && isLocalOrigin(origin)) {
-      if (!reqHostHeader) return origin;
-      try {
-        const originHost = new URL(origin).host.toLowerCase();
-        if (originHost === reqHostHeader.toLowerCase()) return origin;
-      } catch {
-        return null;
-      }
-    }
-    return null;
+    // The devnet's own origin (the explorer) is always allowed.
+    return isSameHostOrigin(origin, reqHostHeader) ? origin : null;
   };
 
   const handleHttpRequest = async (
@@ -247,7 +264,16 @@ export async function createNanoDevnet(
         return;
       }
       const rpcRes = await handleRpcRequest(ledger, parsed.data);
-      sendJson(res, rpcRes.status, rpcRes.body);
+      // With --cors "*" any website can call this server: do not hand it the keys.
+      const anyWebsite =
+        corsOrigin === "*" &&
+        origin !== undefined &&
+        !isSameHostOrigin(origin, hostHeader);
+      sendJson(
+        res,
+        rpcRes.status,
+        anyWebsite ? withoutSecrets(rpcRes.body) : rpcRes.body
+      );
       return;
     }
 
@@ -419,7 +445,8 @@ export async function createNanoDevnet(
             writeFileSync(
               tmpFile,
               JSON.stringify(ledger.exportState(), null, 2),
-              "utf8"
+              // The file holds the seed and private keys: owner-only.
+              { encoding: "utf8", mode: 0o600 }
             );
             renameSync(tmpFile, options.stateFile);
           } catch (err) {

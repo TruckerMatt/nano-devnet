@@ -1,6 +1,6 @@
 {
   "name": "nano-devnet",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Anvil/Hardhat-style local Nano (XNO) block-lattice devnet with real Ed25519/BLAKE2b verification, JSON-RPC, WebSockets, chaos testing, and built-in Explorer UI",
   "license": "MIT",
   "repository": {
@@ -39,6 +39,6 @@
     "@types/ws": "^8.5.13",
     "esbuild": "^0.28.2",
     "typescript": "^5.6.0",
-    "vitest": "^3.0.0"
+    "vitest": "^5.1.2"
   }
 }

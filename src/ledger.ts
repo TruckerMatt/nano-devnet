@@ -20,6 +20,7 @@ import type {
   StoredBlock,
 } from "./types";
 import {
+  DIFFICULTY_THRESHOLDS,
   formatThresholdHex,
   generateWork,
   thresholdForPreset,
@@ -36,6 +37,7 @@ const HEX_16_RE = /^[0-9a-fA-F]{16}$/;
 const UINT_RE = /^\d+$/;
 const XNO_DECIMAL_RE = /^\d{1,12}(?:\.\d{1,30})?$/;
 const MAX_SNAPSHOTS = 50;
+const BOOTSTRAP_WORK = "0".repeat(16);
 
 /** Standard 24-word BIP39 test vector mnemonic — LOCAL DEVNET ONLY. NEVER USE ON MAINNET. */
 export const DEFAULT_DEVNET_MNEMONIC =
@@ -89,6 +91,8 @@ interface InternalSnapshot {
   chaos: ChaosConfig;
   difficulty: DifficultyPreset;
   customThresholdHex?: string;
+  /** Hashes whose delayed auto-confirmation had not fired yet. */
+  pendingConfirmations: string[];
 }
 
 export class NanoLedger {
@@ -115,7 +119,8 @@ export class NanoLedger {
   private accounts = new Map<string, AccountState>();
   private receivables = new Map<string, Map<string, ReceivableEntry>>();
   private snapshots = new Map<string, InternalSnapshot>();
-  private pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+  /** Delayed auto-confirmations that have not fired yet, keyed by block hash. */
+  private pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(
     options: DevnetOptions & {
@@ -262,18 +267,27 @@ export class NanoLedger {
     return Array.from(map.values());
   }
 
-  public getAccountBalance(address: string): {
+  /**
+   * With `onlyConfirmed`, the balance is the one at the account's confirmation
+   * height and unconfirmed incoming sends are left out (the RPC default).
+   */
+  public getAccountBalance(address: string, onlyConfirmed = false): {
     balance: string;
     pending: string;
     receivable: string;
   } {
     const norm = normalizeAddress(address);
     const acc = this.accounts.get(norm);
-    const balance = acc ? acc.balance : "0";
+    let balance = acc ? acc.balance : "0";
+    if (acc && onlyConfirmed) {
+      balance =
+        this.blocks.get(acc.confirmationHeightFrontier)?.block.balance ?? "0";
+    }
     let pendingBig = 0n;
     const map = this.receivables.get(norm);
     if (map) {
       for (const entry of map.values()) {
+        if (onlyConfirmed && !entry.confirmed) continue;
         pendingBig += BigInt(entry.amount);
       }
     }
@@ -281,24 +295,50 @@ export class NanoLedger {
     return { balance, pending, receivable: pending };
   }
 
+  /** Voting weight: total balance of all accounts that delegate to `address`. */
+  public getAccountWeight(address: string): string {
+    const norm = normalizeAddress(address);
+    let weight = 0n;
+    for (const acc of this.accounts.values()) {
+      if (acc.representative === norm) weight += BigInt(acc.balance);
+    }
+    return weight.toString();
+  }
+
   public getAccountHistory(
     address: string,
     count = 10,
     head?: string
   ): StoredBlock[] {
+    return this.getAccountHistoryPage(address, count, head, true).blocks;
+  }
+
+  /**
+   * Like getAccountHistory, but can leave change blocks out. Those do not use up `count`.
+   * `previous` is where the walk stopped, or undefined once the open block was reached.
+   */
+  public getAccountHistoryPage(
+    address: string,
+    count: number,
+    head: string | undefined,
+    includeChanges: boolean
+  ): { blocks: StoredBlock[]; previous?: string } {
     const norm = normalizeAddress(address);
     const acc = this.accounts.get(norm);
-    if (!acc) return [];
+    if (!acc) return { blocks: [] };
     const startHash = head ? head.toUpperCase() : acc.frontier;
     const results: StoredBlock[] = [];
-    let currentHash: string | undefined = startHash;
-    while (currentHash && currentHash !== ZERO_HASH && results.length < count) {
+    let currentHash = startHash;
+    while (currentHash !== ZERO_HASH && results.length < count) {
       const b = this.blocks.get(currentHash);
       if (!b || b.block.account !== norm) break;
-      results.push(b);
+      if (includeChanges || b.subtype !== "change") results.push(b);
       currentHash = b.block.previous;
     }
-    return results;
+    return {
+      blocks: results,
+      previous: this.blocks.has(currentHash) ? currentHash : undefined,
+    };
   }
 
   public getRecentBlocks(limit = 50): StoredBlock[] {
@@ -387,12 +427,49 @@ export class NanoLedger {
         if (!res.ok) {
           throw new Error(`Failed to bootstrap account ${acc.address}: ${res.error}`);
         }
+        // Like genesis, the starting funds are settled whatever the confirmation settings say.
+        this.confirmBlock(res.receiveHash ?? res.sendHash);
       }
+      this.clearPendingTimers();
     }
   }
 
+  /**
+   * Confirms the starting funds in a 0.1.0 file, which left them unconfirmed when
+   * auto-confirmation was off or delayed. They are the first blocks after genesis: one send
+   * without work to each known account in order, all of one amount, each opening its account.
+   * If the chain does not look exactly like that, nothing is confirmed.
+   */
+  private confirmBootstrapBlocks(fundedAddresses: string[]): void {
+    let hash = this.accounts.get(this.genesis.address)?.openBlock;
+    let amount: string | undefined;
+    const receives: string[] = [];
+    for (const address of fundedAddresses) {
+      const next = hash ? this.blocks.get(hash)?.successor : undefined;
+      const send = next ? this.blocks.get(next) : undefined;
+      const account = this.accounts.get(address);
+      const open = account ? this.blocks.get(account.openBlock) : undefined;
+      amount ??= send?.amount;
+      if (
+        !send ||
+        send.subtype !== "send" ||
+        send.block.link_as_account !== address ||
+        send.block.work !== BOOTSTRAP_WORK ||
+        send.amount !== amount ||
+        !open ||
+        open.block.link !== send.hash ||
+        open.block.work !== BOOTSTRAP_WORK
+      ) {
+        return;
+      }
+      receives.push(open.hash);
+      hash = send.hash;
+    }
+    for (const receive of receives) this.confirmBlock(receive);
+  }
+
   public clearPendingTimers(): void {
-    for (const timer of this.pendingTimers) {
+    for (const timer of this.pendingTimers.values()) {
       clearTimeout(timer);
     }
     this.pendingTimers.clear();
@@ -405,15 +482,19 @@ export class NanoLedger {
   private scheduleConfirmation(stored: StoredBlock): void {
     if (!this.chaos.autoConfirm) return;
     if (this.chaos.confirmDelayMs <= 0) {
-      this.markConfirmed(stored);
+      // Never mark the block alone: confirming a block confirms its ancestors.
+      this.confirmBlock(stored.hash);
       return;
     }
-    const hash = stored.hash;
+    this.startConfirmationTimer(stored.hash);
+  }
+
+  private startConfirmationTimer(hash: string): void {
     const timer = setTimeout(() => {
-      this.pendingTimers.delete(timer);
+      this.pendingTimers.delete(hash);
       this.confirmBlock(hash);
     }, this.chaos.confirmDelayMs);
-    this.pendingTimers.add(timer);
+    this.pendingTimers.set(hash, timer);
   }
 
   private markConfirmed(stored: StoredBlock): void {
@@ -436,20 +517,33 @@ export class NanoLedger {
     const start = this.blocks.get(hash.toUpperCase());
     if (!start) return false;
     if (start.confirmed) return true;
+    for (const blk of this.collectUnconfirmed([start])) {
+      this.markConfirmed(blk);
+    }
+    return true;
+  }
 
+  /**
+   * Unconfirmed blocks among `starts` and their ancestors, ancestors first.
+   * With `throughConfirmed`, also looks behind blocks that are already confirmed.
+   */
+  private collectUnconfirmed(
+    starts: StoredBlock[],
+    throughConfirmed = false
+  ): StoredBlock[] {
     // Post-order DFS across both previous-chain and causal source send blocks.
     const order: StoredBlock[] = [];
     const visited = new Set<string>();
-    const stack: Array<{ block: StoredBlock; expanded: boolean }> = [
-      { block: start, expanded: false },
-    ];
+    const stack: Array<{ block: StoredBlock; expanded: boolean }> = starts.map(
+      (block) => ({ block, expanded: false })
+    );
 
     while (stack.length > 0) {
       const frame = stack.pop()!;
       const cur = frame.block;
-      if (cur.confirmed) continue;
+      if (cur.confirmed && !throughConfirmed) continue;
       if (frame.expanded) {
-        order.push(cur);
+        if (!cur.confirmed) order.push(cur);
         continue;
       }
       if (visited.has(cur.hash)) continue;
@@ -458,22 +552,32 @@ export class NanoLedger {
 
       if (cur.block.previous !== ZERO_HASH) {
         const prev = this.blocks.get(cur.block.previous);
-        if (prev && !prev.confirmed && !visited.has(prev.hash)) {
+        if (prev && !visited.has(prev.hash)) {
           stack.push({ block: prev, expanded: false });
         }
       }
       if (cur.subtype === "receive") {
         const src = this.blocks.get(cur.block.link);
-        if (src && !src.confirmed && !visited.has(src.hash)) {
+        if (src && !visited.has(src.hash)) {
           stack.push({ block: src, expanded: false });
         }
       }
     }
 
-    for (const blk of order) {
-      this.markConfirmed(blk);
-    }
-    return true;
+    return order;
+  }
+
+  /** A real node tells an unknown source apart from one that is not receivable. */
+  private missingSourceError(link: string): string {
+    return this.blocks.has(link) ? "Unreceivable" : "Gap source block";
+  }
+
+  /**
+   * Blocks made by the devnet_* helpers carry no real work when the threshold is
+   * above what plain JS can reach: solving it would block the server for minutes.
+   */
+  private helperWorkIsImpractical(isReceive: boolean): boolean {
+    return this.getThreshold(isReceive) > DIFFICULTY_THRESHOLDS.dev;
   }
 
   public processBlock(
@@ -587,10 +691,10 @@ export class NanoLedger {
       const recMap = this.receivables.get(account);
       const pending = recMap?.get(normalizedLink);
       if (!pending) {
-        return { ok: false, error: "Unreceivable" };
+        return { ok: false, error: this.missingSourceError(normalizedLink) };
       }
       if (BigInt(pending.amount) !== nextBalance) {
-        return { ok: false, error: "Balance mismatch" };
+        return { ok: false, error: "Balance and amount delta do not match" };
       }
       subtype = "receive";
       isOpen = true;
@@ -624,10 +728,10 @@ export class NanoLedger {
         const recMap = this.receivables.get(account);
         const pending = recMap?.get(normalizedLink);
         if (!pending) {
-          return { ok: false, error: "Unreceivable" };
+          return { ok: false, error: this.missingSourceError(normalizedLink) };
         }
         if (BigInt(pending.amount) !== expectedReceive) {
-          return { ok: false, error: "Balance mismatch" };
+          return { ok: false, error: "Balance and amount delta do not match" };
         }
         subtype = "receive";
         amount = expectedReceive;
@@ -654,7 +758,7 @@ export class NanoLedger {
       const threshold = this.getThreshold(subtype === "receive");
       const workRes = validateWork(workRoot, work, threshold);
       if (!workRes.valid) {
-        return { ok: false, error: "Block work is invalid" };
+        return { ok: false, error: "Block work is less than threshold" };
       }
     }
 
@@ -737,7 +841,8 @@ export class NanoLedger {
       return { ok: false, error: "Insufficient balance" };
     }
 
-    const work = skipWork
+    const noWork = skipWork || this.helperWorkIsImpractical(false);
+    const work = noWork
       ? "0000000000000000"
       : generateWork(fromState.frontier, this.getThreshold(false)).work;
     const signed = block.send(
@@ -755,7 +860,7 @@ export class NanoLedger {
 
     const sendRes = this.processBlock(signed, {
       expectedSubtype: "send",
-      skipWorkValidation: skipWork,
+      skipWorkValidation: noWork,
     });
     if (!sendRes.ok) return sendRes;
 
@@ -792,7 +897,8 @@ export class NanoLedger {
     const walletBalanceRaw = state ? state.balance : "0";
     const rep = state ? state.representative : receiver.address;
     const workRoot = frontier === ZERO_HASH ? receiver.publicKey : frontier;
-    const work = skipWork
+    const noWork = skipWork || this.helperWorkIsImpractical(true);
+    const work = noWork
       ? "0000000000000000"
       : generateWork(workRoot, this.getThreshold(true)).work;
 
@@ -811,7 +917,7 @@ export class NanoLedger {
 
     return this.processBlock(signed, {
       expectedSubtype: "receive",
-      skipWorkValidation: skipWork,
+      skipWorkValidation: noWork,
     });
   }
 
@@ -893,6 +999,7 @@ export class NanoLedger {
       chaos: { ...this.chaos },
       difficulty: this.difficulty,
       customThresholdHex: this.customThresholdHex,
+      pendingConfirmations: Array.from(this.pendingTimers.keys()),
     });
     return id;
   }
@@ -915,7 +1022,15 @@ export class NanoLedger {
     this.chaos = { ...snap.chaos };
     this.difficulty = snap.difficulty;
     this.customThresholdHex = snap.customThresholdHex;
+    this.resumeConfirmations(snap.pendingConfirmations);
     return true;
+  }
+
+  private resumeConfirmations(hashes: string[]): void {
+    for (const hash of hashes) {
+      const stored = this.blocks.get(hash);
+      if (stored && !stored.confirmed) this.startConfirmationTimer(hash);
+    }
   }
 
   public reset(): void {
@@ -952,6 +1067,7 @@ export class NanoLedger {
         Array.from(m.entries()),
       ]),
       accountHistories: [],
+      pendingConfirmations: Array.from(this.pendingTimers.keys()),
     };
   }
 
@@ -1035,5 +1151,21 @@ export class NanoLedger {
     this.blocks = nextBlocks;
     this.accounts = nextAccounts;
     this.receivables = nextReceivables;
+
+    // Files written by 0.1.0 can hold confirmed blocks with unconfirmed ancestors.
+    const confirmed = Array.from(nextBlocks.values()).filter((b) => b.confirmed);
+    for (const blk of this.collectUnconfirmed(confirmed, true)) {
+      this.markConfirmed(blk);
+    }
+    if (!Array.isArray(state.pendingConfirmations) && Array.isArray(state.knownAccounts)) {
+      this.confirmBootstrapBlocks(state.knownAccounts.map((a) => String(a?.address)));
+    }
+    // They also do not say which blocks were waiting; with a delay set, all were.
+    const waiting = Array.isArray(state.pendingConfirmations)
+      ? state.pendingConfirmations.filter((h) => typeof h === "string")
+      : this.chaos.autoConfirm && this.chaos.confirmDelayMs > 0
+        ? Array.from(nextBlocks.keys())
+        : [];
+    this.resumeConfirmations(waiting);
   }
 }

@@ -63,7 +63,7 @@ describe("NanoLedger", () => {
     const badWorkRes = ledger.processBlock({ ...sendBlock, work: "0000000000000000" });
     // Note: ~1-in-4096 chance 0000000000000000 passes dev threshold (0xfff0000000000000)
     if (!badWorkRes.ok) {
-      expect(badWorkRes.error).toBe("Block work is invalid");
+      expect(badWorkRes.error).toBe("Block work is less than threshold");
     }
 
     const forgedSig =
@@ -113,7 +113,7 @@ describe("NanoLedger", () => {
     );
     const mismatchRes = ledger.processBlock(wrongOpen);
     expect(mismatchRes.ok).toBe(false);
-    if (!mismatchRes.ok) expect(mismatchRes.error).toBe("Balance mismatch");
+    if (!mismatchRes.ok) expect(mismatchRes.error).toBe("Balance and amount delta do not match");
 
     // 3. Valid open block
     const openBlock = block.receive(
